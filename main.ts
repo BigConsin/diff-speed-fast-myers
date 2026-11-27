@@ -16,6 +16,11 @@ import { setFlagsFromString } from 'node:v8';
 // house baseline runs with --no-incremental-marking too).
 setFlagsFromString('--no-incremental-marking');
 
+// Liftoff-only WebAssembly: on the sandbox's single CPU the TurboFan
+// tier-up compilation costs more CPU than it saves, so keep the module
+// on the baseline compiler.
+setFlagsFromString('--no-wasm-tier-up');
+
 const solve = (await import(new URL('./solve.js', import.meta.url).href)) as {
   run: (input: unknown) => unknown;
   runCasesBuffer?: (buf: Uint8Array) => Uint8Array | null;
