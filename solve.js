@@ -13,7 +13,13 @@
 // Speed comes from the data layout, not from a different algorithm: lines are
 // interned once to integer ids (so line equality is an integer compare), the
 // Myers frontier is kept in flat Int32Arrays (one snapshot per edit depth d,
-// which the backtrack then walks), and no path objects are allocated.
+// which the backtrack then walks), and no path objects are allocated. The
+// search is also confined to a diagonal band around the end diagonal: a
+// common subsequence of the two middles (LIS over lines unique in both,
+// greedily filled in between) gives an upper bound U on the edit distance,
+// and a state with d + |kEnd - k| > U provably cannot lie on a shortest
+// path, nor can a shortest path step from it into the band, so those
+// diagonals are skipped without changing any result.
 
 const CONTEXT = 3;
 
@@ -40,6 +46,93 @@ function tokenize(text, ids) {
   return { toks, parts, bare, count };
 }
 
+// Upper bound on the edit distance of aMid/bMid: n + m - 2 * (length of a
+// common subsequence). The subsequence is built from LIS anchors over lines
+// unique in both texts, then a greedy fill inside each gap between anchors.
+function distanceUpperBound(aMid, bMid, distinct) {
+  const n = aMid.length;
+  const m = bMid.length;
+  if (n === 0 || m === 0) return n + m;
+  const cntB = new Int32Array(distinct);
+  for (let j = 0; j < m; j++) cntB[bMid[j]]++;
+  const off = new Int32Array(distinct + 1);
+  for (let i = 0; i < distinct; i++) off[i + 1] = off[i] + cntB[i];
+  const posFlat = new Int32Array(m);
+  {
+    const w = off.slice(0, distinct);
+    for (let j = 0; j < m; j++) posFlat[w[bMid[j]]++] = j;
+  }
+  const cntA = new Int32Array(distinct);
+  for (let i = 0; i < n; i++) cntA[aMid[i]]++;
+
+  // LIS over the (a-index, b-index) pairs of lines unique in both texts.
+  const pairI = [];
+  const pairJ = [];
+  const pairPrev = [];
+  const tails = [];
+  for (let i = 0; i < n; i++) {
+    const id = aMid[i];
+    if (cntA[id] !== 1 || cntB[id] !== 1) continue;
+    const j = posFlat[off[id]];
+    const pi = pairJ.length;
+    pairI.push(i);
+    pairJ.push(j);
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairJ[tails[mid]] < j) lo = mid + 1;
+      else hi = mid;
+    }
+    pairPrev.push(lo > 0 ? tails[lo - 1] : -1);
+    if (lo === tails.length) tails.push(pi);
+    else tails[lo] = pi;
+  }
+  const anchorA = [];
+  const anchorB = [];
+  if (tails.length > 0) {
+    let t = tails[tails.length - 1];
+    while (t !== -1) {
+      anchorA.push(pairI[t]);
+      anchorB.push(pairJ[t]);
+      t = pairPrev[t];
+    }
+    anchorA.reverse();
+    anchorB.reverse();
+  }
+  let matches = anchorA.length;
+
+  // Greedy fill between anchors. Cursors only move forward: gaps are
+  // processed in order and their b-ranges increase.
+  const cursor = off.slice(0, distinct);
+  let pa = 0;
+  let pb = 0;
+  const fill = (a1, b1) => {
+    let cnt = 0;
+    let j = pb;
+    for (let i = pa; i < a1; i++) {
+      const id = aMid[i];
+      const end = off[id] + cntB[id];
+      let c = cursor[id];
+      while (c < end && posFlat[c] < j) c++;
+      if (c < end && posFlat[c] < b1) {
+        cnt++;
+        j = posFlat[c] + 1;
+        c++;
+      }
+      cursor[id] = c;
+    }
+    return cnt;
+  };
+  for (let g = 0; g < anchorA.length; g++) {
+    matches += fill(anchorA[g], anchorB[g]);
+    pa = anchorA[g] + 1;
+    pb = anchorB[g] + 1;
+  }
+  matches += fill(n, m);
+  return n + m - 2 * matches;
+}
+
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
@@ -64,109 +157,111 @@ export function run(input) {
   const aBase = prefix;
   const bBase = prefix;
 
-  // ---- Myers forward pass over the middle, snapshotting the frontier per d.
-  // trace[off[d] + j] is the furthest old position (count of old lines used)
-  // reached on diagonal k = -d + 2j after d edits and the following snake, or
-  // -1 when that diagonal is unreachable at depth d. off[d] = d(d+1)/2.
-  // The live frontier itself is kept in two small reusable buffers (x and y
-  // per diagonal) so the inner loop touches only cache-hot arrays. On a
-  // diagonal the snake's new position is x - k, so a snake is a scan of x
-  // against the single bound min(nMid, mMid + k).
+  // ---- Myers forward pass over the middle, banded around the end
+  // diagonal kEnd = nMid - mMid. snapLo[d]/snapHi[d] give the j range kept
+  // at depth d (diagonal k = -d + 2j); the snapshot stores the furthest old
+  // position reached per kept diagonal, or -1 when unreachable, at
+  // trace[snapOff[d] + (j - snapLo[d])]. The live frontier is one small
+  // buffer of x values (y is always x - k), so the inner loop touches only
+  // cache-hot arrays; on a diagonal the snake is a scan of x against the
+  // single bound min(nMid, mMid + k), maintained as a running value.
   const aMid = a.subarray(aBase, aBase + nMid);
   const bMid = b.subarray(bBase, bBase + mMid);
-  let trace = new Int32Array(1 << 20);
-  const off = (d) => (d * (d + 1)) / 2;
-  const ensure = (need) => {
-    if (need <= trace.length) return;
-    let cap = trace.length;
-    while (cap < need) cap *= 2;
-    const nt = new Int32Array(cap);
-    nt.set(trace);
-    trace = nt;
-  };
-  let bufX = new Int32Array(nMid + mMid + 2);
-  let bufY = new Int32Array(nMid + mMid + 2);
-  let tmpX = new Int32Array(nMid + mMid + 2);
-  let tmpY = new Int32Array(nMid + mMid + 2);
+  const kEnd = nMid - mMid;
+  let trace = new Int32Array(1 << 21);
+  const snapOff = [];
+  const snapLo = [];
+  const snapHi = [];
 
-  let dFinal = -1;
-  // d = 0: just the initial snake.
-  {
-    const lim = nMid < mMid ? nMid : mMid;
-    let X = 0;
-    while (X < lim && aMid[X] === bMid[X]) X++;
-    bufX[0] = X;
-    bufY[0] = X;
-    trace[0] = X;
-    if (X >= nMid && X >= mMid) dFinal = 0;
-  }
-  if (dFinal < 0) {
-    const maxD = nMid + mMid;
-    outer:
-    for (let d = 1; d <= maxD; d++) {
-      const curOff = off(d);
-      ensure(curOff + d + 1);
-      let k = -d;
-      // Edge j = 0 (k = -d): only an insertion, from the previous j = 0.
-      {
-        const xa = bufX[0];
-        if (xa < 0 || bufY[0] >= mMid) {
-          tmpX[0] = -1;
-          tmpY[0] = 0;
-        } else {
-          let X = xa;
-          let lim = mMid + k;
-          if (lim > nMid) lim = nMid;
-          while (X < lim && aMid[X] === bMid[X - k]) X++;
-          tmpX[0] = X;
-          tmpY[0] = X - k;
-          if (X >= nMid && X - k >= mMid) { dFinal = d; trace.set(tmpX.subarray(0, d + 1), curOff); break outer; }
-        }
-      }
-      // Interior diagonals: both candidates.
-      for (let j = 1; j < d; j++) {
-        k += 2;
-        const xr = bufX[j - 1];
-        const xa = bufX[j];
-        const delX = xr >= 0 && xr < nMid ? xr + 1 : -2;
-        const insX = xa >= 0 && bufY[j] < mMid ? xa : -2;
-        if (delX === -2 && insX === -2) {
-          tmpX[j] = -1;
-          tmpY[j] = 0;
-          continue;
-        }
-        let X = delX >= insX ? delX : insX;
-        let lim = mMid + k;
-        if (lim > nMid) lim = nMid;
-        while (X < lim && aMid[X] === bMid[X - k]) X++;
-        tmpX[j] = X;
-        tmpY[j] = X - k;
-        if (X >= nMid && X - k >= mMid) { dFinal = d; trace.set(tmpX.subarray(0, d + 1), curOff); break outer; }
-      }
-      // Edge j = d (k = d): only a deletion, from the previous j = d - 1.
-      {
-        k += 2;
-        const j = d;
-        const xr = bufX[j - 1];
-        if (xr < 0 || xr >= nMid) {
-          tmpX[j] = -1;
-          tmpY[j] = 0;
-        } else {
-          let X = xr + 1;
-          let lim = mMid + k;
-          if (lim > nMid) lim = nMid;
-          while (X < lim && aMid[X] === bMid[X - k]) X++;
-          tmpX[j] = X;
-          tmpY[j] = X - k;
-          if (X >= nMid && X - k >= mMid) { dFinal = d; trace.set(tmpX.subarray(0, d + 1), curOff); break outer; }
-        }
-      }
-      trace.set(tmpX.subarray(0, d + 1), curOff);
-      const sx = bufX; bufX = tmpX; tmpX = sx;
-      const sy = bufY; bufY = tmpY; tmpY = sy;
+  const search = (U) => {
+    snapOff.length = 0;
+    snapLo.length = 0;
+    snapHi.length = 0;
+    let traceUsed = 0;
+    const bandLo = (d) => {
+      const kb = kEnd - (U - d);
+      return Math.ceil(((kb > -d ? kb : -d) + d) / 2);
+    };
+    const bandHi = (d) => {
+      const kb = kEnd + (U - d);
+      return Math.floor(((kb < d ? kb : d) + d) / 2);
+    };
+    let bufX = new Int32Array(nMid + mMid + 2);
+    let tmpX = new Int32Array(nMid + mMid + 2);
+    // d = 0: just the initial snake.
+    let prevLo = bandLo(0);
+    let prevHi = bandHi(0);
+    {
+      const lim = nMid < mMid ? nMid : mMid;
+      let X = 0;
+      while (X < lim && aMid[X] === bMid[X]) X++;
+      snapOff.push(0);
+      snapLo.push(prevLo);
+      snapHi.push(prevHi);
+      traceUsed = prevHi - prevLo + 1;
+      trace[0] = X;
+      bufX[0] = X;
+      if (X >= nMid && X >= mMid) return 0;
     }
-  }
+    for (let d = 1; d <= U; d++) {
+      const curLo = bandLo(d);
+      const curHi = bandHi(d);
+      const curOff = traceUsed;
+      snapOff.push(curOff);
+      snapLo.push(curLo);
+      snapHi.push(curHi);
+      traceUsed += curHi - curLo + 1;
+      if (traceUsed > trace.length) {
+        let cap = trace.length * 2;
+        while (cap < traceUsed) cap *= 2;
+        const nt = new Int32Array(cap);
+        nt.set(trace.subarray(0, curOff));
+        trace = nt;
+      }
+      let k = -d + 2 * curLo;
+      let limRun = mMid + k;
+      if (limRun > nMid) limRun = nMid;
+      let found = false;
+      for (let j = curLo; j <= curHi; j++, k += 2) {
+        const xr = j - 1 >= prevLo && j - 1 <= prevHi ? bufX[j - 1 - prevLo] : -1;
+        const xa = j >= prevLo && j <= prevHi ? bufX[j - prevLo] : -1;
+        const delX = xr >= 0 && xr < nMid ? xr + 1 : -2;
+        const insX = xa >= 0 && xa - (k + 1) < mMid ? xa : -2;
+        if (delX === -2 && insX === -2) {
+          tmpX[j - curLo] = -1;
+        } else {
+          let X = delX >= insX ? delX : insX;
+          while (X < limRun && aMid[X] === bMid[X - k]) X++;
+          tmpX[j - curLo] = X;
+          if (X >= nMid && X - k >= mMid) found = true;
+        }
+        limRun += 2;
+        if (limRun > nMid) limRun = nMid;
+        if (found) {
+          trace.set(tmpX.subarray(0, j - curLo + 1), curOff);
+          return d;
+        }
+      }
+      trace.set(tmpX.subarray(0, curHi - curLo + 1), curOff);
+      const sx = bufX;
+      bufX = tmpX;
+      tmpX = sx;
+      prevLo = curLo;
+      prevHi = curHi;
+    }
+    return -1;
+  };
+
+  let U = distanceUpperBound(aMid, bMid, ids.size);
+  if (U > nMid + mMid) U = nMid + mMid;
+  let dFinal = search(U);
+  if (dFinal < 0) dFinal = search(nMid + mMid); // bound failed: full search
   if (dFinal < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
+  const snapX = (d, k) => {
+    const j = (k + d) / 2;
+    if (j < snapLo[d] || j > snapHi[d]) return -1;
+    return trace[snapOff[d] + (j - snapLo[d])];
+  };
   // ---- Backtrack: per edit step d, its kind and the snake that follows it.
   const editKind = new Uint8Array(dFinal + 1); // 1 = deletion, 2 = insertion
   const snakeAfter = new Int32Array(dFinal + 1);
@@ -175,13 +270,10 @@ export function run(input) {
     let by = mMid;
     for (let d = dFinal; d >= 1; d--) {
       const k = bx - by;
-      const prevOff = off(d - 1);
-      const hasR = k > -d;
-      const hasA = k < d;
-      const xr = hasR ? trace[prevOff + (k + d - 2) / 2] : -1;
-      const xa = hasA ? trace[prevOff + (k + d) / 2] : -1;
-      const canR = hasR && xr >= 0 && xr < nMid;
-      const canA = hasA && xa >= 0 && xa - (k + 1) < mMid;
+      const xr = snapX(d - 1, k - 1);
+      const xa = snapX(d - 1, k + 1);
+      const canR = xr >= 0 && xr < nMid;
+      const canA = xa >= 0 && xa - (k + 1) < mMid;
       let xMid;
       let yMid;
       if (canR && (!canA || xr + 1 >= xa)) {
