@@ -161,10 +161,12 @@ export function run(input) {
   // diagonal kEnd = nMid - mMid. snapLo[d]/snapHi[d] give the j range kept
   // at depth d (diagonal k = -d + 2j); the snapshot stores the furthest old
   // position reached per kept diagonal, or -1 when unreachable, at
-  // trace[snapOff[d] + (j - snapLo[d])]. The live frontier is one small
-  // buffer of x values (y is always x - k), so the inner loop touches only
-  // cache-hot arrays; on a diagonal the snake is a scan of x against the
-  // single bound min(nMid, mMid + k), maintained as a running value.
+  // trace[snapOff[d] + (j - snapLo[d])]. Snapshots are written straight
+  // into the trace, so the next depth reads its predecessor row back from
+  // there and no separate frontier buffers or copy pass are needed; y is
+  // always x - k, and on a diagonal the snake is a scan of x against the
+  // single bound min(nMid, mMid + k), kept as a running value. The end can
+  // only be reached on diagonal kEnd, so the reach check runs only there.
   const aMid = a.subarray(aBase, aBase + nMid);
   const bMid = b.subarray(bBase, bBase + mMid);
   const kEnd = nMid - mMid;
@@ -186,11 +188,10 @@ export function run(input) {
       const kb = kEnd + (U - d);
       return Math.floor(((kb < d ? kb : d) + d) / 2);
     };
-    let bufX = new Int32Array(nMid + mMid + 2);
-    let tmpX = new Int32Array(nMid + mMid + 2);
     // d = 0: just the initial snake.
     let prevLo = bandLo(0);
     let prevHi = bandHi(0);
+    let prevOff = 0;
     {
       const lim = nMid < mMid ? nMid : mMid;
       let X = 0;
@@ -200,7 +201,6 @@ export function run(input) {
       snapHi.push(prevHi);
       traceUsed = prevHi - prevLo + 1;
       trace[0] = X;
-      bufX[0] = X;
       if (X >= nMid && X >= mMid) return 0;
     }
     for (let d = 1; d <= U; d++) {
@@ -218,36 +218,72 @@ export function run(input) {
         nt.set(trace.subarray(0, curOff));
         trace = nt;
       }
+      const jEnd = (d + kEnd) % 2 === 0 ? (d + kEnd) / 2 : -1;
       let k = -d + 2 * curLo;
-      let limRun = mMid + k;
-      if (limRun > nMid) limRun = nMid;
+      let idx = curLo - prevLo;
+      let w = 0;
       let found = false;
-      for (let j = curLo; j <= curHi; j++, k += 2) {
-        const xr = j - 1 >= prevLo && j - 1 <= prevHi ? bufX[j - 1 - prevLo] : -1;
-        const xa = j >= prevLo && j <= prevHi ? bufX[j - prevLo] : -1;
-        const delX = xr >= 0 && xr < nMid ? xr + 1 : -2;
+      let j = curLo;
+      // Left edge: present exactly when curLo === prevLo; this diagonal's
+      // deletion predecessor lies outside the previous row.
+      if (curLo === prevLo) {
+        const xa = trace[prevOff + idx];
         const insX = xa >= 0 && xa - (k + 1) < mMid ? xa : -2;
-        if (delX === -2 && insX === -2) {
-          tmpX[j - curLo] = -1;
+        if (insX === -2) {
+          trace[curOff + w] = -1;
         } else {
-          let X = delX >= insX ? delX : insX;
-          while (X < limRun && aMid[X] === bMid[X - k]) X++;
-          tmpX[j - curLo] = X;
-          if (X >= nMid && X - k >= mMid) found = true;
+          let X = insX;
+          let Y = X - k;
+          let lim = mMid + k;
+          if (lim > nMid) lim = nMid;
+          while (X < lim && aMid[X] === bMid[Y]) { X++; Y++; }
+          trace[curOff + w] = X;
+          if (j === jEnd && X >= nMid && Y >= mMid) found = true;
         }
-        limRun += 2;
-        if (limRun > nMid) limRun = nMid;
-        if (found) {
-          trace.set(tmpX.subarray(0, j - curLo + 1), curOff);
-          return d;
+        j++; k += 2; idx++; w++;
+      }
+      // Interior diagonals: both predecessors are in the previous row.
+      if (!found) {
+        const inHi = Math.min(curHi, prevHi);
+        for (; j <= inHi; j++, k += 2, idx++, w++) {
+          const xr = trace[prevOff + idx - 1];
+          const xa = trace[prevOff + idx];
+          const delX = xr >= 0 && xr < nMid ? xr + 1 : -2;
+          const insX = xa >= 0 && xa - (k + 1) < mMid ? xa : -2;
+          if (delX === -2 && insX === -2) {
+            trace[curOff + w] = -1;
+            continue;
+          }
+          let X = delX >= insX ? delX : insX;
+          let Y = X - k;
+          let lim = mMid + k;
+          if (lim > nMid) lim = nMid;
+          while (X < lim && aMid[X] === bMid[Y]) { X++; Y++; }
+          trace[curOff + w] = X;
+          if (j === jEnd && X >= nMid && Y >= mMid) { found = true; break; }
         }
       }
-      trace.set(tmpX.subarray(0, curHi - curLo + 1), curOff);
-      const sx = bufX;
-      bufX = tmpX;
-      tmpX = sx;
+      // Right edge: present exactly when curHi === prevHi + 1; this
+      // diagonal's insertion predecessor lies outside the previous row.
+      if (!found && curHi === prevHi + 1 && j === curHi) {
+        const xr = trace[prevOff + idx - 1];
+        const delX = xr >= 0 && xr < nMid ? xr + 1 : -2;
+        if (delX === -2) {
+          trace[curOff + w] = -1;
+        } else {
+          let X = delX;
+          let Y = X - k;
+          let lim = mMid + k;
+          if (lim > nMid) lim = nMid;
+          while (X < lim && aMid[X] === bMid[Y]) { X++; Y++; }
+          trace[curOff + w] = X;
+          if (j === jEnd && X >= nMid && Y >= mMid) found = true;
+        }
+      }
+      if (found) return d;
       prevLo = curLo;
       prevHi = curHi;
+      prevOff = curOff;
     }
     return -1;
   };
